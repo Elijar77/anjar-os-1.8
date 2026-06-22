@@ -1,0 +1,82 @@
+name: Build Anjar OS ISO
+
+# Runs automatically when you add/update files, and can be re-run by hand
+# from the Actions tab ("Run workflow").
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Get the files from this repository
+        uses: actions/checkout@v4
+
+      - name: Free up disk space on the runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+            /opt/hostedtoolcache /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" 2>/dev/null || true
+          sudo docker image prune --all --force 2>/dev/null || true
+          echo "Free space now:"; df -h /
+
+      - name: Unpack the Anjar kit
+        run: |
+          ARCHIVE=$(ls anjar-os-build-*.tar* anjar-os-build-*.zip 2>/dev/null | head -1)
+          echo "Using archive: $ARCHIVE"
+          case "$ARCHIVE" in
+            *.zip) unzip -o "$ARCHIVE" ;;
+            *)     tar -xf "$ARCHIVE" ;;
+          esac
+          test -d anjar-os-build
+
+      - name: Pre-flight - verify every package name exists in Debian 13 (fast, ~1 min)
+        run: |
+          docker run --rm -v "$PWD/anjar-os-build:/build" -w /build debian:trixie bash -c '
+            set -e
+            export DEBIAN_FRONTEND=noninteractive
+            echo "deb http://deb.debian.org/debian trixie main contrib non-free non-free-firmware" > /etc/apt/sources.list
+            rm -f /etc/apt/sources.list.d/debian.sources
+            apt-get update -qq
+            missing=""
+            for f in config/package-lists/*.list.chroot; do
+              for p in $(grep -vE "^[[:space:]]*#|^[[:space:]]*$" "$f"); do
+                apt-cache show "$p" >/dev/null 2>&1 || missing="$missing $p"
+              done
+            done
+            if [ -n "$missing" ]; then
+              echo "=== WRONG / MISSING PACKAGE NAMES:$missing"
+              echo "Fix these in config/package-lists/ then re-run."
+              exit 1
+            fi
+            echo "OK - all package names exist in Debian 13. Proceeding to build."
+          '
+
+      - name: Build the ISO inside Debian 13 (the long step, ~30-60 min)
+        run: |
+          docker run --rm --privileged \
+            -v "$PWD/anjar-os-build:/build" -w /build \
+            debian:trixie bash -c '
+              set -e
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y live-build debootstrap debian-archive-keyring \
+                xorriso squashfs-tools mtools dosfstools grub-pc-bin grub-efi-amd64-bin ca-certificates
+              # Full build (live + persistence + install-to-disk).
+              # If it ever fails on disk space, change the 1 below to 0:
+              #   echo "ANJAR_INSTALLER=0" > .anjar-build.conf
+              echo "ANJAR_INSTALLER=1" > .anjar-build.conf
+              lb config
+              lb build
+              echo "Built:"; ls -lh *.iso
+            '
+
+      - name: Upload the finished ISO
+        uses: actions/upload-artifact@v4
+        with:
+          name: anjar-os-iso
+          path: anjar-os-build/*.iso
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
